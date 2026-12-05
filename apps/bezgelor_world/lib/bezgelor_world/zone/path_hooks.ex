@@ -378,8 +378,10 @@ defmodule BezgelorWorld.Zone.PathHooks do
           )
         end
 
-        supported
+        hub
+        |> Settler.resource_items()
         |> Enum.with_index()
+        |> Enum.filter(fn {item, _index} -> item in supported end)
         |> Enum.reduce(state, fn {item, index}, state ->
           creature = PathData.resource_node(item)
           places = Settler.node_places(hub, depots, height, index)
