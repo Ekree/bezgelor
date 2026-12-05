@@ -237,6 +237,14 @@ defmodule BezgelorWorld.Path.MissionRulesTest do
       assert Settler.sheriff_bit(row(2120), 1) == nil
     end
 
+    test "a hub spawns nodes for every resource item with a known resource creature" do
+      hub = PathData.row(:settler_hub, 21)
+      assert Settler.resource_items(hub) == [14_404, 14_403]
+      assert Settler.node_items(hub) == [14_404, 14_403]
+      assert is_integer(PathData.resource_node(14_404))
+      assert is_integer(PathData.resource_node(14_403))
+    end
+
     test "a hub without resource places rings its depots" do
       hub = PathData.row(:settler_hub, 116)
       places = Settler.node_places(hub, %{26_351 => [{0.0, 0.0, 0.0}]})
