@@ -63,7 +63,7 @@ defmodule BezgelorWorld.Zone.Creatures do
     case Keyword.fetch(opts, :spawns) do
       {:ok, spawns} ->
         spawns = BezgelorWorld.Quest.ChecklistIndex.assign(spawns)
-        spawns = spawns |> excluding(opts[:exclude]) |> with_entity_types(opts[:entity_types])
+        spawns = spawns |> mark_harvest_units() |> excluding(opts[:exclude]) |> with_entity_types(opts[:entity_types])
         {count, cs} = spawn_from_definitions(cs, spawns)
         Logger.info("Loaded #{count} instance spawns for world #{cs.world_id}")
         {count, %{cs | loaded: true}}
@@ -142,6 +142,7 @@ defmodule BezgelorWorld.Zone.Creatures do
         # Checklist units without a captured QuestChecklistIdx get distinct ones.
         defs =
           (zone_data.creature_spawns ++ collectables(zone_data) ++ designed)
+          |> mark_harvest_units()
           |> BezgelorWorld.Quest.ChecklistIndex.assign()
           # Captured units moved where a player can reach them (bez-in1x).
           |> BezgelorWorld.DesignedSpawns.apply_moves(world_id)
@@ -196,6 +197,22 @@ defmodule BezgelorWorld.Zone.Creatures do
   # Who sees it is a quest gate (`BezgelorWorld.Zone.VisibilityGates`): the unit is the gate open.
   @open_state_props [26_859]
   @plain_object_types [@mailbox, @bind_point, @instance_portal, @harvest_unit]
+
+  # Creature spawns can carry the same Creature2 harvesting metadata as object
+  # spawns. The harvesting table is authoritative: send those units to the
+  # client as HarvestUnit (5), otherwise the client treats ore/relic nodes as
+  # ordinary attackable NonPlayer creatures and the gather interaction never
+  # becomes available. This also covers duplicate object spawns filtered by
+  # collectables/1 because their creature-spawn counterpart is retained.
+  defp mark_harvest_units(spawns) do
+    Enum.map(spawns, fn spawn ->
+      if BezgelorData.Tradeskills.harvest_node(spawn.creature_id) do
+        Map.put(spawn, :entity_type, @harvest_unit)
+      else
+        spawn
+      end
+    end)
+  end
 
   defp collectables(zone_data) do
     known =
