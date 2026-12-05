@@ -364,18 +364,35 @@ defmodule BezgelorWorld.Zone.PathHooks do
   end
 
   defp spawn_hub_nodes(state, hub_id, effect) do
-    with %{} = hub <- PathData.row(:settler_hub, hub_id),
-         [item | _] <- Settler.node_items(hub),
-         creature when is_integer(creature) <- PathData.resource_node(item) do
-      places = Settler.node_places(hub, depot_positions(state), &BezgelorData.Terrain.height_at(state.zone_id, &1, &2))
+    case PathData.row(:settler_hub, hub_id) do
+      %{} = hub ->
+        depots = depot_positions(state)
+        height = &BezgelorData.Terrain.height_at(state.zone_id, &1, &2)
+        supported = Settler.node_items(hub)
 
-      # Info, not debug: the test servers and production log from info up, and a client test ("F does
-      # nothing", 2026-11-30) needs to see whether the zone made the nodes at all.
-      Logger.info("[Path] Settler hub #{hub_id}: #{length(places)} resource nodes of item #{item}")
+        missing = Enum.reject(Settler.resource_items(hub), &(&1 in supported))
 
-      Enum.reduce(places, state, &spawn_resource_node(&2, creature, item, &1, effect))
-    else
-      _ -> state
+        if missing != [] do
+          Logger.warning(
+            "[Path] Settler hub #{hub_id}: no gatherable resource-node creature for items #{inspect(missing)}"
+          )
+        end
+
+        supported
+        |> Enum.with_index()
+        |> Enum.reduce(state, fn {item, index}, state ->
+          creature = PathData.resource_node(item)
+          places = Settler.node_places(hub, depots, height, index)
+
+          Logger.info(
+            "[Path] Settler hub #{hub_id}: #{length(places)} resource nodes of item #{item} (creature #{creature})"
+          )
+
+          Enum.reduce(places, state, &spawn_resource_node(&2, creature, item, &1, effect))
+        end)
+
+      _ ->
+        state
     end
   end
 
