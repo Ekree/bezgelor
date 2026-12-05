@@ -226,6 +226,26 @@ defmodule BezgelorWorld.Tradeskills.ZoneHarvestTest do
     end
   end
 
+  test "creature spawns with harvesting data are exposed as HarvestUnit entities" do
+    zones = BezgelorData.Store.get_all_spawn_zones()
+
+    harvest_spawns =
+      Enum.flat_map(zones, fn zone_data ->
+        case BezgelorWorld.Zone.Creatures.world_spawn_defs(zone_data.world_id) do
+          {:ok, defs, _designed} ->
+            Enum.filter(defs, fn spawn ->
+              not is_nil(BezgelorData.Tradeskills.harvest_node(spawn.creature_id))
+            end)
+
+          :error ->
+            []
+        end
+      end)
+
+    assert harvest_spawns != [], "expected game data to include harvestable creature spawns"
+    assert Enum.all?(harvest_spawns, &(&1.entity_type == 5))
+  end
+
   test "a node out of reach is refused", ctx do
     p = player("Faraway", level: 10)
     a = join(ctx.zone, p, :a)
