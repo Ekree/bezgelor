@@ -80,12 +80,9 @@ defmodule BezgelorWorld.Path.Settler do
   """
   @spec node_items(map()) :: [non_neg_integer()]
   def node_items(hub) do
-    with [item | _] <- resource_items(hub),
-         creature when is_integer(creature) <- PathData.resource_node(item) do
-      [item]
-    else
-      _ -> []
-    end
+    hub
+    |> resource_items()
+    |> Enum.filter(&(is_integer(PathData.resource_node(&1))))
   end
 
   @doc """
@@ -95,11 +92,16 @@ defmodule BezgelorWorld.Path.Settler do
   """
   @spec node_places(map(), %{non_neg_integer() => [tuple()]}, (number(), number() -> number() | nil)) ::
           [{float(), float(), float()}]
-  def node_places(hub, depots, height_fun \\ fn _x, _z -> nil end) do
+  def node_places(hub, depots, height_fun \\ fn _x, _z -> nil end),
+    do: node_places(hub, depots, height_fun, 0)
+
+  @doc "Where the nodes for resource slot `index` (0..2) of a hub go."
+  @spec node_places(map(), %{non_neg_integer() => [tuple()]}, (number(), number() -> number() | nil), 0..2) ::
+          [{float(), float(), float()}]
+  def node_places(hub, depots, height_fun, index) when index in 0..2 do
     places =
-      for r <- 0..2,
-          l <- 0..3,
-          id = Map.get(hub, :"worldLocation2IdMapResource0#{r}Loc0#{l}", 0),
+      for l <- 0..3,
+          id = Map.get(hub, :"worldLocation2IdMapResource0#{index}Loc0#{l}", 0),
           id > 0,
           {:ok, wl} <- [BezgelorData.Store.get(:world_locations, id)],
           uniq: true,
@@ -111,7 +113,9 @@ defmodule BezgelorWorld.Path.Settler do
       for group <- PathData.improvement_groups(hub.id),
           {x, y, z} <- Map.get(depots, group.creature2IdDepot, []),
           i <- 0..(@ring_count - 1) do
-        angle = 2 * :math.pi() * i / @ring_count
+        # Rotate each resource ring by half a node interval so different
+        # resources do not occupy exactly the same six positions.
+        angle = 2 * :math.pi() * (i + index * 0.5) / @ring_count
         rx = x + @ring_radius * :math.cos(angle)
         rz = z + @ring_radius * :math.sin(angle)
         {rx, ground(height_fun.(rx, rz), y), rz}
