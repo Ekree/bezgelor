@@ -56,9 +56,22 @@ defmodule BezgelorWorld.Zone.Harvest do
   """
   @spec used(map(), non_neg_integer(), non_neg_integer(), (map(), non_neg_integer(), non_neg_integer() -> map())) :: map()
   def used(state, guid, unit_id, credit \\ fn s, _, _ -> s end) do
+    gather(state, guid, unit_id, credit, true)
+  end
+
+  @doc """
+  A HarvestUnit destroyed by weapon damage still yields its gathering materials.
+  Unlike an ordinary activation, destroying the node does not require an equipped
+  gathering tool; its profession/level prerequisite is still enforced.
+  """
+  def destroyed(state, guid, unit_id, credit \\ fn s, _, _ -> s end) do
+    gather(state, guid, unit_id, credit, false)
+  end
+
+  defp gather(state, guid, unit_id, credit, require_tool?) do
     case Creatures.get(state.zone_creatures, unit_id, now()) do
       %{spawn_def: %{entity_type: @harvest_unit} = spawn_def, entity: %Entity{} = node} ->
-        harvest(state, guid, node, spawn_def, credit)
+        harvest(state, guid, node, spawn_def, credit, require_tool?)
 
       _ ->
         state
@@ -69,7 +82,7 @@ defmodule BezgelorWorld.Zone.Harvest do
       state
   end
 
-  defp harvest(state, guid, node, spawn_def, credit) do
+  defp harvest(state, guid, node, spawn_def, credit, require_tool?) do
     info = Data.harvest_node(node.creature_id)
 
     with %{character: %{id: cid} = character, connection: conn} <- state.player_info[guid] || {:error, :not_here},
@@ -79,7 +92,7 @@ defmodule BezgelorWorld.Zone.Harvest do
          tiers = Tradeskills.tiers(cid),
          true <- can_harvest?(info, character, tiers) || {:error, :tradeskill_tier},
          :ok <- HousingPlugs.permit(state, guid, spawn_def),
-         :ok <- tool_check(cid, info) do
+         :ok <- if(require_tool?, do: tool_check(cid, info), else: :ok) do
       state = credit.(state, guid, node.guid)
       zone_creatures = Creatures.remove(state.zone_creatures, node.guid)
       state = %{state | zone_creatures: zone_creatures}
