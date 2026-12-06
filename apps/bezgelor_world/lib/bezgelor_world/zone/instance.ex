@@ -3744,7 +3744,20 @@ defmodule BezgelorWorld.Zone.Instance do
   defp credit_kill(state, [killer | _] = guids, %Entity{creature_id: creature_id} = creature)
        when is_integer(creature_id) do
     BezgelorWorld.Zone.InstanceHooks.killed(state, creature)
-    state = Loot.killed(state, killer, guids, creature)
+
+    # HarvestUnits are destructible in retail: weapon damage is a slower
+    # alternative to the gathering interaction, but still awards node yields.
+    # Do not pass them through the ordinary creature loot table.
+    harvest_unit? =
+      get_in(state.zone_creatures.creatures, [creature.guid, :spawn_def, :entity_type]) == 5
+
+    state =
+      if harvest_unit? do
+        BezgelorWorld.Zone.Harvest.destroyed(state, killer, creature.guid, &unit_activated/3)
+      else
+        Loot.killed(state, killer, guids, creature)
+      end
+
     state = ActivityHooks.killed(state, guids, creature, &script_effect/2)
 
     # Group members near the kill share it (BezgelorWorld.Group.ZoneHooks).
