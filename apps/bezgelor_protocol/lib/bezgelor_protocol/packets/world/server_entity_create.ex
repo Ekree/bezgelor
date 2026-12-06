@@ -1351,9 +1351,14 @@ defmodule BezgelorProtocol.Packets.World.ServerEntityCreate do
     ArgumentError -> nil
   end
 
-  # NexusForever NonPlayerEntity sets HasInteractionPrereq for vendors.
+  # NexusForever NonPlayerEntity sets HasInteractionPrereq for units whose
+  # client-side activation must be offered. HarvestUnits have no activate spell
+  # in Creature2 (their gathering action is ClientEntityInteract), so set the
+  # flag explicitly or the client never offers the interaction.
   defp creature_create_flags(spawn_def) do
-    if spawn_def[:vendor], do: @create_flag_has_interaction_prereq, else: 0
+    if spawn_def[:vendor] or spawn_def[:entity_type] == @entity_type_harvest_unit,
+      do: @create_flag_has_interaction_prereq,
+      else: 0
   end
 
   # Per-spawn stats captured by NexusForever (entity_stats), e.g. the level a
