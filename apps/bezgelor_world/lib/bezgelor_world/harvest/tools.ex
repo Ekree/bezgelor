@@ -86,6 +86,11 @@ defmodule BezgelorWorld.Harvest.Tools do
   The item id of the character's equipped tool, from its equipped items
   (`BezgelorDb.Schema.InventoryItem` rows or maps with `:slot, :item_id`).
   """
-  @spec equipped_tool([map()]) :: non_neg_integer() | nil
-  def equipped_tool(equipped), do: Enum.find_value(equipped, fn i -> if i.slot == @tool_slot, do: i.item_id end)
+  @spec equipped_tool([map()], non_neg_integer()) :: non_neg_integer() | nil
+  def equipped_tool(equipped, tradeskill_id) do
+    Enum.find_value(equipped, fn i ->
+      if i.slot in [@tool_slot, 7] and matches?(i.item_id, tradeskill_id),
+        do: i.item_id
+    end)
+  end
 end

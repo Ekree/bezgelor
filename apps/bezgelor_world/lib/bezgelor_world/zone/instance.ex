@@ -38,6 +38,8 @@ defmodule BezgelorWorld.Zone.Instance do
 
   use GenServer
 
+  @harvest_spell_bases [13852, 19770, 21373]
+
   alias BezgelorCore.{AI, Entity, SpatialGrid}
   alias BezgelorProtocol.{AbilityPackets, Connection, PacketWriter}
 
@@ -654,6 +656,10 @@ defmodule BezgelorWorld.Zone.Instance do
         {:quest_objective, guid, type, data, progress}
       )
 
+  @doc "Refresh harvesting abilities after a tradeskill is learned or dropped."
+  def tradeskills_changed({zone_id, instance_id}, guid),
+    do: GenServer.cast(via_tuple(zone_id, instance_id), {:tradeskills_changed, guid})
+
   @doc """
   ClientZoneChange: the player entered WorldZone `zone_id` (EnterZone
   objectives, server-started communicator calls).
@@ -857,6 +863,10 @@ defmodule BezgelorWorld.Zone.Instance do
         via_tuple(zone_id, instance_id),
         {:activate_unit, guid, unit_id, mode, client_cast_id}
       )
+
+  @doc "Route a ClientEntityInteract to harvesting only when its target is a harvest node."
+  def interact_unit({zone_id, instance_id}, guid, unit_id),
+    do: GenServer.cast(via_tuple(zone_id, instance_id), {:interact_harvest_unit, guid, unit_id})
 
   @doc """
   The player used unit `unit_id` by a message of its own rather than an activation: a bind to a
@@ -1909,6 +1919,9 @@ defmodule BezgelorWorld.Zone.Instance do
   def handle_cast({:quest_objective, guid, type, data, progress}, state),
     do: {:noreply, update_quests(state, guid, &PlayerQuests.objective(&1, type, data, progress))}
 
+  def handle_cast({:tradeskills_changed, guid}, state),
+    do: {:noreply, sync_tradeskill_abilities(state, guid)}
+
   def handle_cast({:quest_event, guid, event}, state),
     do: {:noreply, quest_event(state, guid, event)}
 
@@ -2071,6 +2084,15 @@ defmodule BezgelorWorld.Zone.Instance do
      |> BezgelorWorld.Zone.Harvest.used(guid, unit_id, &plain_harvest_credit/3)
      |> portal_activated(guid, unit_id)
      |> plain_exit_unit(guid, unit_id)}
+  end
+
+  # ClientEntityInteract: handle harvest nodes without changing other interactions.
+  def handle_cast({:interact_harvest_unit, guid, unit_id}, state) do
+    if harvest_node?(state, unit_id) do
+      {:noreply, BezgelorWorld.Zone.Harvest.used(state, guid, unit_id, &plain_harvest_credit/3)}
+    else
+      {:noreply, state}
+    end
   end
 
   # ClientActivateUnitCast. The unit's activate spell is cast as the player's own cast and the
@@ -3748,8 +3770,10 @@ defmodule BezgelorWorld.Zone.Instance do
     # HarvestUnits are destructible in retail: weapon damage is a slower
     # alternative to the gathering interaction, but still awards node yields.
     # Do not pass them through the ordinary creature loot table.
+    # Use the creature ID already supplied by the kill event. Do not
+    # perform a second live-creature lookup after the node has been killed.
     harvest_unit? =
-      get_in(state.zone_creatures.creatures, [creature.guid, :spawn_def, :entity_type]) == 5
+      not is_nil(BezgelorData.Tradeskills.harvest_node(creature_id))
 
     state =
       if harvest_unit? do
@@ -5573,6 +5597,78 @@ defmodule BezgelorWorld.Zone.Instance do
 
   defp now, do: System.monotonic_time(:millisecond)
 
+  # Keep live harvesting abilities synchronized with the character's active
+  # tradeskills. Only harvesting Spell4Base ids are eligible for removal here.
+  defp sync_tradeskill_abilities(state, guid) do
+    case Map.get(state.player_info, guid) do
+      %{character: character, connection: connection, spells: spells, spec: spec} = info
+      when is_pid(connection) ->
+        known = spells.abilities
+
+        active_harvest =
+          character
+          |> AbilityPackets.abilities(Map.get(spells, :amp_ids))
+          |> Enum.filter(&(&1 in @harvest_spell_bases))
+          |> Enum.uniq()
+
+        gone =
+          Enum.filter(@harvest_spell_bases, fn base ->
+            base in known and base not in active_harvest
+          end)
+
+        kept = AbilityPackets.drop_abilities(known, gone)
+        added = active_harvest -- AbilityPackets.present(kept)
+
+        if gone == [] and added == [] do
+          state
+        else
+          packets =
+            AbilityPackets.removal_packets(
+              character,
+              for(
+                {base, index} <- Enum.with_index(known),
+                base in gone,
+                do: {index, base}
+              )
+            ) ++ AbilityPackets.added_packets(character, length(kept), added)
+
+          Enum.each(packets, fn {opcode, data} ->
+            Connection.send_packet(connection, opcode, data)
+          end)
+
+          book =
+            AbilityPackets.book_packet(
+              character,
+              AbilityPackets.present(kept ++ added),
+              spec
+            )
+
+          {book_opcode, book_data} = AbilityPackets.encode(book)
+          Connection.send_packet(connection, book_opcode, book_data)
+
+          if gone != [] do
+            for index <- 0..(BezgelorData.Abilities.max_specs() - 1) do
+              action_set = AbilityPackets.action_set_packet(spec, index, character.level || 1)
+              {opcode, data} = AbilityPackets.encode(action_set)
+              Connection.send_packet(connection, opcode, data)
+            end
+
+            send(connection, {:abilities_removed, gone})
+          end
+
+          if added != [] do
+            send(connection, {:abilities_added, added})
+          end
+
+          updated_info = put_in(info.spells.abilities, kept ++ added)
+          %{state | player_info: Map.put(state.player_info, guid, updated_info)}
+        end
+
+      _ ->
+        state
+    end
+  end
+
   # Run a PlayerQuests function for a player and send what it produced. Its
   # level (which experience can raise) is kept on the entity too.
   defp update_quests(state, guid, fun) do
@@ -5757,27 +5853,98 @@ defmodule BezgelorWorld.Zone.Instance do
     %{visible_creatures: visible, unit: unit}
   end
 
-  defp activate_unit_cast(state, guid, unit_id, client_cast_id) do
-    case ClientSideInteractions.spell(state.zone_creatures, unit_id) do
+  # The invisible unit standing on a harvest node (Zone.Creatures
+  # spawn_harvest_companions/2): using it harvests the node it names.
+  # The gathering animation retail played: the node's tradeskill spell (Spell4
+  # 451 Rocks, 453 Wood, 455 Artifact; a 2 s cast, 5 m) cast as the player's own,
+  # and the node gathered when it completes (harvest_cast_done/3). Off with
+  # `config :bezgelor_world, :harvest_cast, false` (the press gathers at once).
+  # A gathering cast ran to its end: the node is gathered now. Only for the press
+  # that started it (harvest_cast_unit), so the spell's own Activate effect on any
+  # other unit is untouched.
+  defp harvest_cast_done(state, guid, unit_id) do
+    case get_in(state, [:harvest_cast_unit, guid]) do
       nil ->
-        case ClientSideInteractions.any_spell(state.zone_creatures, unit_id) do
-          # No activate spell: nothing to wait for.
-          nil ->
-            {:noreply,
-             state
-             |> unit_activated(guid, unit_id)
-             |> BezgelorWorld.Zone.Harvest.used(guid, unit_id)}
+        state
 
-          # A unit whose activate spell is a normal cast (the Hoverboard Projector's 86744,
-          # castMethod 0, 1500 ms): its effects run too - the hoverboard's SummonMount proxy
-          # grants and summons the board (bez-ox4). A harvest node is gathered at once: its
-          # nine activate spells are all the instant 1817, so the press is the success. Its
-          # own checks decide (tier, tool, range) and it credits the activation when they
-          # pass; casting the spell too would credit a node that was refused.
-          spell4_id ->
-            if harvest_node?(state, unit_id) do
-              {:noreply, BezgelorWorld.Zone.Harvest.used(state, guid, unit_id, &unit_activated/3)}
-            else
+      cast_unit ->
+        state = Map.put(state, :harvest_cast_unit, Map.delete(state[:harvest_cast_unit] || %{}, guid))
+
+        if cast_unit == unit_id or harvest_companion?(state, cast_unit) do
+          target = if cast_unit == unit_id, do: unit_id, else: cast_unit
+          BezgelorWorld.Zone.Harvest.used(state, guid, target, &unit_activated/3)
+        else
+          state
+        end
+    end
+  end
+
+  defp start_harvest_cast(state, guid, unit_id, client_cast_id) do
+    with node when not is_nil(node) <- harvest_target(state, unit_id),
+         {:ok, info} <-
+           BezgelorWorld.Zone.Harvest.can_gather(state, guid, node.entity, node.spawn_def, true),
+         tradeskill when not is_nil(tradeskill) <- info && info.tradeskill_id,
+         spell4_id when not is_nil(spell4_id) <-
+           BezgelorWorld.Zone.Harvest.harvest_spell(tradeskill) do
+      request =
+        ClientSideInteractions.request(spell4_id, unit_id, client_cast_id, state.zone_creatures)
+
+      state
+      |> update_caster(guid, &Caster.cast(&1, request, &2, now()))
+      |> Map.put(:harvest_cast_unit, Map.put(state[:harvest_cast_unit] || %{}, guid, unit_id))
+    else
+      {:error, _reason} -> state
+      _ -> state
+    end
+  end
+
+  # The node a harvest press names: the node itself, or the node its companion stands on.
+  defp harvest_target(state, unit_id) do
+    case Creatures.get(state.zone_creatures, unit_id, now()) do
+      %{spawn_def: %{entity_type: 5}} = cs ->
+        cs
+
+      %{spawn_def: %{harvest_companion: id}, entity: %Entity{position: pos}} when is_integer(id) ->
+        state.zone_creatures.creatures
+        |> Enum.find_value(fn {_g, c} ->
+          if c.spawn_def[:entity_type] == 5 and c.entity.creature_id == id and
+               BezgelorWorld.Interaction.distance(c.entity.position, pos) < 3.0,
+             do: c,
+             else: nil
+        end)
+
+      _ ->
+        nil
+    end
+  end
+
+  defp harvest_companion?(state, unit_id) do
+    case Creatures.get(state.zone_creatures, unit_id, System.monotonic_time(:millisecond)) do
+      %{spawn_def: %{harvest_companion: id}} when is_integer(id) -> true
+      _ -> false
+    end
+  end
+
+  defp activate_unit_cast(state, guid, unit_id, client_cast_id) do
+    cond do
+      (harvest_node?(state, unit_id) or harvest_companion?(state, unit_id)) and
+          Application.get_env(:bezgelor_world, :harvest_cast, false) ->
+        {:noreply, start_harvest_cast(state, guid, unit_id, client_cast_id)}
+
+      harvest_node?(state, unit_id) or harvest_companion?(state, unit_id) ->
+        {:noreply, BezgelorWorld.Zone.Harvest.used(state, guid, unit_id, &unit_activated/3)}
+
+      true ->
+      case ClientSideInteractions.spell(state.zone_creatures, unit_id) do
+        nil ->
+          case ClientSideInteractions.any_spell(state.zone_creatures, unit_id) do
+            nil ->
+              {:noreply,
+               state
+               |> unit_activated(guid, unit_id)
+               |> BezgelorWorld.Zone.Harvest.used(guid, unit_id)}
+
+            spell4_id ->
               request =
                 ClientSideInteractions.request(
                   spell4_id,
@@ -5787,14 +5954,19 @@ defmodule BezgelorWorld.Zone.Instance do
                 )
 
               {:noreply, update_caster(state, guid, &Caster.cast(&1, request, &2, now()))}
-            end
-        end
+          end
 
-      spell4_id ->
-        request =
-          ClientSideInteractions.request(spell4_id, unit_id, client_cast_id, state.zone_creatures)
+        spell4_id ->
+          request =
+            ClientSideInteractions.request(
+              spell4_id,
+              unit_id,
+              client_cast_id,
+              state.zone_creatures
+            )
 
-        {:noreply, update_caster(state, guid, &Caster.cast(&1, request, &2, now()))}
+          {:noreply, update_caster(state, guid, &Caster.cast(&1, request, &2, now()))}
+      end
     end
   end
 
@@ -5804,6 +5976,7 @@ defmodule BezgelorWorld.Zone.Instance do
   # activities, scripts.
   defp unit_activated(state, guid, unit_id) do
     log_activation(state, guid, unit_id)
+    state = harvest_cast_done(state, guid, unit_id)
     state = LoreHooks.activated(state, guid, unit_id, :cast)
 
     activated = fn credit ->
@@ -6757,7 +6930,7 @@ defmodule BezgelorWorld.Zone.Instance do
   end
 
   defp harvest_node?(state, unit_id) do
-    match?(%{spawn_def: %{entity_type: 5}}, Creatures.get(state.zone_creatures, unit_id, now()))
+    BezgelorWorld.Zone.Harvest.harvestable?(state.zone_creatures, unit_id)
   end
 
   # What identifies a unit for the quest log's used-unit record (`quest.used_units`) and

@@ -106,6 +106,20 @@ defmodule BezgelorWorld.Handler.TradeskillHandler do
   def run(ctx, :client_tradeskill_learn, %{learn: learn, drop: drop}) do
     with {:ok, _} = ok <- Tradeskills.learn(ctx.character, learn, drop) do
       BezgelorWorld.Tradeskills.QuestHooks.learned(ctx.session)
+
+      case {Map.get(ctx.session, :world_id), Map.get(ctx.session, :entity_guid)} do
+        {zone_id, guid} when not is_nil(zone_id) and not is_nil(guid) ->
+          instance_id = Map.get(ctx.session, :instance_id) || 1
+
+          BezgelorWorld.Zone.Instance.tradeskills_changed(
+            {zone_id, instance_id},
+            guid
+          )
+
+        _ ->
+          :ok
+      end
+
       ok
     end
   end

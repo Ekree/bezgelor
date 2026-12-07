@@ -43,11 +43,21 @@ defmodule BezgelorWorld.Zone.Harvest do
 
   require Logger
 
-  @harvest_unit 5
   @respawn_ms {180_000, 300_000}
 
   @doc "The respawn range of a gathered node, in ms (designed)."
   def respawn_range, do: @respawn_ms
+
+  @doc "Returns whether a creature has harvesting data."
+  def harvestable?(zone_creatures, unit_id) do
+    case Creatures.get(zone_creatures, unit_id, now()) do
+      %{entity: %Entity{creature_id: creature_id}} when is_integer(creature_id) ->
+        not is_nil(Data.harvest_node(creature_id))
+
+      _ ->
+        false
+    end
+  end
 
   @doc """
   `guid` used unit `unit_id`. Does nothing unless it is a harvest node.
@@ -70,8 +80,23 @@ defmodule BezgelorWorld.Zone.Harvest do
 
   defp gather(state, guid, unit_id, credit, require_tool?) do
     case Creatures.get(state.zone_creatures, unit_id, now()) do
-      %{spawn_def: %{entity_type: @harvest_unit} = spawn_def, entity: %Entity{} = node} ->
-        harvest(state, guid, node, spawn_def, credit, require_tool?)
+      # An invisible companion unit standing on a harvest node (Zone.Creatures
+      # spawn_harvest_companions/2): the client draws the node's "F" prompt on it
+      # because it carries Activate spell 1817, which the node's own creature
+      # lacks. It is used on behalf of the node it names.
+      %{spawn_def: %{harvest_companion: node_creature_id}} when is_integer(node_creature_id) ->
+        case node_at(state, unit_id) do
+          nil -> state
+          node -> harvest(state, guid, node.entity, node.spawn_def, credit, require_tool?)
+        end
+
+      %{spawn_def: spawn_def, entity: %Entity{creature_id: creature_id} = node}
+      when is_integer(creature_id) ->
+        if Data.harvest_node(creature_id) do
+          harvest(state, guid, node, spawn_def, credit, require_tool?)
+        else
+          state
+        end
 
       _ ->
         state
@@ -80,6 +105,89 @@ defmodule BezgelorWorld.Zone.Harvest do
     error ->
       Logger.error("[Harvest] #{unit_id} by #{guid} failed: #{Exception.format(:error, error, __STACKTRACE__)}")
       state
+  end
+
+  # The harvest node a companion unit was spawned on: the node whose position it
+  # shares. The companion carries the node's creature id in its spawn_def.
+  defp node_at(state, companion_id) do
+    with %{spawn_def: %{harvest_companion: node_creature_id}, entity: %Entity{position: comp_pos}} <-
+           Creatures.get(state.zone_creatures, companion_id, now()) do
+      node =
+        state.zone_creatures.creatures
+        |> Enum.find_value(fn {_guid, cs} ->
+          case cs.spawn_def do
+            %{entity_type: 5} ->
+              if cs.entity.creature_id == node_creature_id and
+                   Interaction.distance(cs.entity.position, comp_pos) < 3.0,
+                 do: cs,
+                 else: nil
+
+            _ ->
+              nil
+          end
+        end)
+
+      if node == nil do
+        near =
+          state.zone_creatures.creatures
+          |> Enum.filter(fn {_g, cs} -> cs.spawn_def[:entity_type] == 5 end)
+          |> Enum.map(fn {_g, cs} ->
+            {cs.entity.creature_id, cs.spawn_def[:creature_id],
+             Float.round(Interaction.distance(cs.entity.position, comp_pos), 2)}
+          end)
+
+        Logger.info(
+          "[Harvest] node_at: companion #{companion_id} wants creature #{inspect(node_creature_id)} at #{inspect(comp_pos)}; " <>
+            "nodes nearby (entity.creature_id, spawn.creature_id, dist): #{inspect(Enum.take(near, 6))}"
+        )
+      end
+
+      node
+    else
+      _ ->
+        Logger.info("[Harvest] node_at: companion #{companion_id} has no harvest_companion in its spawn_def")
+        nil
+    end
+  end
+
+  # The invisible companion unit spawned on `node` (Zone.Creatures
+  # spawn_harvest_companions/2), or nil.
+  defp companion_of(zone_creatures, node) do
+    zone_creatures.creatures
+    |> Enum.find_value(fn {guid, cs} ->
+      case cs.spawn_def do
+        %{harvest_companion: id} when is_integer(id) ->
+          if cs.entity.creature_id == 6153 and
+               Interaction.distance(cs.entity.position, node.position) < 3.0,
+             do: guid,
+             else: nil
+
+        _ ->
+          nil
+      end
+    end)
+  end
+
+  @doc """
+  Whether `guid` may gather `node` right now: the same checks `harvest/6` makes
+  before it rewards. `{:ok, info}` or `{:error, reason}`. Pure of the rewards, so
+  the gathering spell can be cast only when the press will succeed.
+  """
+  @spec can_gather(map(), non_neg_integer(), %Entity{}, map(), boolean()) ::
+          {:ok, map() | nil} | {:error, atom()}
+  def can_gather(state, guid, node, spawn_def, require_tool?) do
+    info = Data.harvest_node(node.creature_id)
+
+    with %{character: %{id: cid} = character} <- state.player_info[guid] || {:error, :not_here},
+         %Entity{position: position, health: h} when is_integer(h) and h > 0 <- state.entities[guid] || {:error, :dead},
+         true <- (state.player_info[guid][:ghost] == nil) || {:error, :dead},
+         true <- Interaction.distance(position, node.position) <= Interaction.range() || {:error, :out_of_range},
+         tiers = Tradeskills.tiers(cid),
+         true <- can_harvest?(info, character, tiers) || {:error, :tradeskill_tier},
+         :ok <- HousingPlugs.permit(state, guid, spawn_def),
+         :ok <- if(require_tool?, do: tool_check(cid, info), else: :ok) do
+      {:ok, info}
+    end
   end
 
   defp harvest(state, guid, node, spawn_def, credit, require_tool?) do
@@ -95,6 +203,14 @@ defmodule BezgelorWorld.Zone.Harvest do
          :ok <- if(require_tool?, do: tool_check(cid, info), else: :ok) do
       state = credit.(state, guid, node.guid)
       zone_creatures = Creatures.remove(state.zone_creatures, node.guid)
+      # The invisible unit that gave the node its "F" prompt goes with it, or it
+      # stays behind offering a prompt with no node to gather.
+      zone_creatures =
+        case companion_of(zone_creatures, node) do
+          nil -> zone_creatures
+          companion_guid -> Creatures.remove(zone_creatures, companion_guid)
+        end
+
       state = %{state | zone_creatures: zone_creatures}
       schedule_respawn(spawn_def)
 
@@ -145,7 +261,7 @@ defmodule BezgelorWorld.Zone.Harvest do
   defp tool_check(cid, info) do
     if Tools.required?() do
       equipped = BezgelorDb.Inventory.get_items(cid, :equipped)
-      Tools.check(info, Tools.equipped_tool(equipped))
+      Tools.check(info, Tools.equipped_tool(equipped, info.tradeskill_id))
     else
       :ok
     end
@@ -165,6 +281,16 @@ defmodule BezgelorWorld.Zone.Harvest do
   end
 
   defp tell(_state, _guid, _reason, _info), do: :ok
+
+  # The harvesting spell of a node's tradeskill (Spell4, all a 2 s cast and a
+  # 5 m range): casting it is the gathering animation retail played, and the node
+  # is harvested when it completes. "Generic Quest Spell - Rocks Harvesting" 451
+  # and its siblings, one per resource.
+  @harvest_spells %{13 => 451, 15 => 453, 18 => 455}
+
+  @doc "The harvesting spell (Spell4) of a tradeskill, or nil."
+  @spec harvest_spell(non_neg_integer() | nil) :: non_neg_integer() | nil
+  def harvest_spell(tradeskill_id), do: Map.get(@harvest_spells, tradeskill_id)
 
   defp tool_name(%{tradeskill_id: 13}), do: "Laser Pickaxe"
   defp tool_name(%{tradeskill_id: 15}), do: "Laser Chainsaw"

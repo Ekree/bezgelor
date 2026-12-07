@@ -105,11 +105,10 @@ defmodule BezgelorWorld.Zone.Creatures do
           )
         end
 
-        {count, cs} =
-          spawn_from_definitions(
-            cs,
-            defs |> excluding(exclude) |> with_entity_types(entity_types)
-          )
+        spawns = defs |> excluding(exclude) |> with_entity_types(entity_types)
+
+        {count, cs} = spawn_from_definitions(cs, spawns)
+        cs = spawn_harvest_companions(cs, spawns)
 
         Logger.info(
           "Loaded #{count} creature spawns for world #{world_id} (#{length(designed)} designed)"
@@ -197,6 +196,12 @@ defmodule BezgelorWorld.Zone.Creatures do
   # Who sees it is a quest gate (`BezgelorWorld.Zone.VisibilityGates`): the unit is the gate open.
   @open_state_props [26_859]
   @plain_object_types [@mailbox, @bind_point, @instance_portal, @harvest_unit]
+  # A harvest node's creature has no activate spell in the client's tables
+  # (Creature2 spell4IdActivate00 = 0), so the client builds no "F" entry for it.
+  # An invisible unit carrying the generic Activate spell (1817) is spawned on
+  # the node, as the house door and the exit pad are (creature 6153).
+  @harvest_companion 6_153
+  @invisible_display 21_780
 
   # Creature spawns can carry the same Creature2 harvesting metadata as object
   # spawns. The harvesting table is authoritative: send those units to the
@@ -1891,5 +1896,35 @@ defmodule BezgelorWorld.Zone.Creatures do
           &BezgelorProtocol.Connection.send_packet(&1, :server_entity_command, packet_data)
         )
     end
+  end
+
+  # One invisible NonPlayer unit per harvest node, at the node's position: it
+  # carries Activate spell 1817, which is what the client builds the "F" prompt
+  # from. Its spawn_def names the node's creature id (`harvest_companion`) so
+  # Harvest.gather/5 finds the node it stands on.
+  defp spawn_harvest_companions(cs, spawns) do
+    spawns
+    |> Enum.filter(&(Map.get(&1, :entity_type) == @harvest_unit))
+    |> Enum.reduce(cs, fn s, cs ->
+      def_ = %{
+        entity_type: 0,
+        creature_id: @harvest_companion,
+        position: s.position,
+        rotation: {0.0, 0.0, 0.0},
+        area_id: Map.get(s, :area_id, 0),
+        display_info: @invisible_display,
+        outfit_info: 0,
+        faction1: 0,
+        faction2: 0,
+        respawn_time_ms: 0,
+        designed: true,
+        harvest_companion: s.creature_id
+      }
+
+      case spawn_dynamic(cs, def_) do
+        {{:ok, _guid}, cs} -> cs
+        {_err, cs} -> cs
+      end
+    end)
   end
 end

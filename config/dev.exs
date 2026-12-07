@@ -97,6 +97,10 @@ config :bezgelor_core,
 # (packets: :debug) when chasing a protocol problem.
 config :bezgelor_world, log_levels: [packets: :info]
 
+# Gathering plays its animation (Spell4 451/453/455, a 2 s cast) instead of
+# harvesting the moment F is pressed. Set to false for the instant harvest.
+config :bezgelor_world, harvest_cast: true
+
 # Set a higher stacktrace during development. Avoid configuring such
 # in production as building large stacktraces may be expensive.
 config :phoenix, :stacktrace_depth, 20

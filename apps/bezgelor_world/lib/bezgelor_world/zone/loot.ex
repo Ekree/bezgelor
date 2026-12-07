@@ -260,7 +260,20 @@ defmodule BezgelorWorld.Zone.Loot do
   def harvested(state, guid, %Entity{} = node, drops) do
     config = Config.get()
     {party, rule} = harvest_party(state, guid, node.position, config)
-    place_drops(state, party, drops, node, config, %{tier: :harvest, creature_id: node.creature_id, name: node.name, level: node.level}, rule)
+
+    # The node is destroyed before this function runs. Attach the loot
+    # notification to the living harvester, not the destroyed node.
+    loot_owner = %{node | guid: guid}
+
+    place_drops(
+      state,
+      party,
+      drops,
+      loot_owner,
+      config,
+      %{tier: :harvest, creature_id: node.creature_id, name: node.name, level: node.level},
+      rule
+    )
   end
 
   @doc """
@@ -319,13 +332,13 @@ defmodule BezgelorWorld.Zone.Loot do
             pinata_faction: Map.get(config, :gm_faction, 0),
             # Every unit the client is sent carries its model; a pinata sent with
             # DisplayInfo 0 is the leading suspect for the 2026-10-12 crash.
-            pinata_display: if(Map.get(config, :gm_no_display, false), do: 0, else: pinata_display(pinata_creature(drop))),
+            pinata_display: pinata_display(pinata_creature(drop)),
             created_at: now,
             expires_at: now + config.pinata_lifetime_ms,
             # The members whose client has the pinata unit now (see sync_views/1).
             shown_to: MapSet.new(),
             # GM `:notify` test aid: the drop is never sent as a unit.
-            pinata_units: Map.get(config, :gm_show, :full) != :notify
+            pinata_units: true
           })
 
         {entry, rr}
